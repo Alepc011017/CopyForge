@@ -296,6 +296,14 @@ el mismo motor Rust.
     Funcionalmente correcto, pero anti-patrón.
   - Verificación: 38 tests de core; smoke en ventana con `COPYFORGE_THROTTLE_US`:
     pausa 5 s ⇒ no arrancan más ficheros; reanudar ⇒ 4 ficheros, 0 fallos.
+- **P4.4-fix2** ✅ Hecho — `<hash-p4.4-fix2>` — `throttle_us` sin parameter drilling.
+  - El throttle solo se usa en el bucle de `copy_file`; se eliminan el campo de
+    `CopyEngine` y el parámetro propagado por `copy_task`, `copy_symlink`,
+    `copy_symlink_followed` y `copy_file`.
+  - `copy_file` lee `COPYFORGE_THROTTLE_US` una vez por archivo bajo
+    `#[cfg(debug_assertions)]`; declaración y sleep desaparecen en release.
+    La pausa/reanudación compartida por `with_pause` no cambia.
+  - Verificación: builds debug y release con warnings denegados; core (41 tests) OK.
 - **P4.6a** ✅ Hecho — `a6ef65c` (+ `eb04e0a`) — CLI en la GUI.
   - `src/cli.rs`: `LaunchArgs` + `Command::Copy/Move(TransferArgs)` (clap);
     `From<TransferArgs> for GuiOptions`; re-exportado como `LaunchArgs`.

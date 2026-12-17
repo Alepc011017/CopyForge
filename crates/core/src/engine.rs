@@ -23,9 +23,6 @@ pub struct CopyEngine {
     cancel: CancellationToken,
     /// P4.4: pausa/reanudar. Lo comparte `CopyState` (Tauri) vía `with_pause`.
     paused: Arc<AtomicBool>,
-    /// P4.4: retardo artificial por chunk en debug (`COPYFORGE_THROTTLE_US`);
-    /// 0 en release (la rama del sleep se compila fuera).
-    throttle_us: u64,
 }
 
 impl CopyEngine {
@@ -40,21 +37,11 @@ impl CopyEngine {
         events_tx: mpsc::Sender<CopyEvent>,
         paused: Arc<AtomicBool>,
     ) -> Self {
-        // El throttle solo se lee en debug; en release es 0.
-        #[cfg(debug_assertions)]
-        let throttle_us: u64 = std::env::var("COPYFORGE_THROTTLE_US")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        #[cfg(not(debug_assertions))]
-        let throttle_us: u64 = 0;
-
         Self {
             options,
             events_tx,
             cancel: CancellationToken::new(),
             paused,
-            throttle_us,
         }
     }
 
@@ -91,7 +78,6 @@ impl CopyEngine {
             let cancel = self.cancel.clone();
             // P4.4: la pausa la consulta la propia tarea.
             let paused = self.paused.clone();
-            let throttle_us = self.throttle_us;
             let sem = sem.clone();
 
             handles.push(tokio::spawn(async move {
@@ -103,7 +89,7 @@ impl CopyEngine {
                     let Ok(_permit) = sem.acquire_owned().await else {
                         return;
                     };
-                    copy_task(&task, &opts, &tx, &cancel, &paused, throttle_us).await
+                    copy_task(&task, &opts, &tx, &cancel, &paused).await
                 };
                 let _ = rtx.send(result).await;
             }));
@@ -186,7 +172,6 @@ async fn copy_task(
     events: &mpsc::Sender<CopyEvent>,
     cancel: &CancellationToken,
     paused: &Arc<AtomicBool>,
-    throttle_us: u64,
 ) -> FileResult {
     if cancel.is_cancelled() {
         return FileResult::Failed { path: task.src.clone(), error: CopyError::Cancelled };
@@ -208,8 +193,8 @@ async fn copy_task(
             // Fix 2: no cuenta como archivo
             FileResult::DirCreated
         }
-        TaskKind::Symlink => copy_symlink(task, opts, events, cancel, paused, throttle_us).await,
-        TaskKind::File => copy_file(task, opts, events, cancel, paused, throttle_us).await,
+        TaskKind::Symlink => copy_symlink(task, opts, events, cancel, paused).await,
+        TaskKind::File => copy_file(task, opts, events, cancel, paused).await,
     }
 }
 
@@ -219,14 +204,13 @@ async fn copy_symlink(
     events: &mpsc::Sender<CopyEvent>,
     cancel: &CancellationToken,
     paused: &Arc<AtomicBool>,
-    throttle_us: u64,
 ) -> FileResult {
     if cancel.is_cancelled() {
         return FileResult::Failed { path: task.src.clone(), error: CopyError::Cancelled };
     }
 
     if opts.follow_symlinks {
-        return copy_symlink_followed(task, opts, events, cancel, paused, throttle_us).await;
+        return copy_symlink_followed(task, opts, events, cancel, paused).await;
     } else {
         // Recrear el enlace sin seguirlo.
         let link_target = match fs::read_link(&task.src).await {
@@ -272,7 +256,7 @@ async fn copy_symlink(
             if platform::is_privilege_error(&e) {
                 let reason = e.to_string();
                 debug!("symlink sin privilegio, fallback a contenido: {:?} ({reason})", task.src);
-                return match copy_symlink_followed(task, opts, events, cancel, paused, throttle_us).await {
+                return match copy_symlink_followed(task, opts, events, cancel, paused).await {
                     FileResult::Copied { bytes } => FileResult::Fallback {
                         src: task.src.clone(), dst: task.dst.clone(), bytes, is_dir: false, reason,
                     },
@@ -301,7 +285,6 @@ async fn copy_symlink_followed(
     events: &mpsc::Sender<CopyEvent>,
     cancel: &CancellationToken,
     paused: &Arc<AtomicBool>,
-    throttle_us: u64,
 ) -> FileResult {
     match fs::metadata(&task.src).await {
         Ok(m) if m.is_dir() => {
@@ -318,7 +301,7 @@ async fn copy_symlink_followed(
                 size: m.len(),
                 kind: TaskKind::File,
             };
-            copy_file(&file_task, opts, events, cancel, paused, throttle_us).await
+            copy_file(&file_task, opts, events, cancel, paused).await
         }
         Ok(_) => {
             debug!("symlink especial omitido: {:?}", task.src);
@@ -346,9 +329,16 @@ async fn copy_file(
     events: &mpsc::Sender<CopyEvent>,
     cancel: &CancellationToken,
     paused: &Arc<AtomicBool>,
-    throttle_us: u64,
 ) -> FileResult {
     let start = Instant::now();
+
+    // Instrumentación para el smoke de pausa: una lectura por archivo.
+    // Tanto la declaración como su uso desaparecen en release.
+    #[cfg(debug_assertions)]
+    let throttle_us = std::env::var("COPYFORGE_THROTTLE_US")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
 
     // --- política de sobrescritura ---
     if let Ok(dst_meta) = fs::metadata(&task.dst).await {
@@ -439,11 +429,11 @@ async fn copy_file(
             continue;
         }
 
-        // P4.4 (debug): throttle artificial por chunk para el smoke en ventana.
-        // En release `throttle_us` es 0 y esta rama se compila fuera.
         #[cfg(debug_assertions)]
         if throttle_us > 0 {
-            tokio::time::sleep(std::time::Duration::from_micros(throttle_us)).await;
+            tokio::time::sleep(
+                std::time::Duration::from_micros(throttle_us)
+            ).await;
         }
 
         let n = match src.read(&mut buf).await {
